@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import secrets
 import time
 from dataclasses import dataclass
@@ -26,10 +25,16 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
-SCOPE = "eye:devices:read"
-OAUTH_MOUNT = "/face-detect-auth"
-AUTH_CODE_TTL = 5 * 60
-PENDING_TTL = 10 * 60
+from app.core.config import (
+    AUTH_CODE_TTL,
+    FACE_DETECT_LOGIN_TOKEN,
+    OAUTH_MOUNT,
+    PENDING_TTL,
+    PUBLIC_BASE_URL,
+    SCOPE,
+)
+from app.core.logger import logger
+from app.helpers.login_page import render_login_page
 
 
 @dataclass
@@ -42,36 +47,6 @@ class _Pending:
     code_challenge: str
     resource: str | None
     expires_at: float
-
-
-def _login_page(txn_id: str, action: str, error: str | None = None) -> str:
-    error_html = (
-        f'<p class="err">{html.escape(error)}</p>' if error else ""
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>Connect Face Detect</title>
-  <style>
-    body {{ font-family: system-ui, sans-serif; background: #f6f7f9; padding: 2rem; }}
-    form {{ max-width: 380px; margin: 0 auto; background: #fff; padding: 1.5rem; border-radius: 12px; }}
-    input, button {{ width: 100%; box-sizing: border-box; margin-top: .4rem; padding: .7rem; }}
-    button {{ margin-top: 1rem; background: #0b5fff; color: #fff; border: 0; border-radius: 8px; }}
-    .err {{ color: #8a1f1f; background: #fdecec; padding: .6rem; border-radius: 8px; }}
-  </style>
-</head>
-<body>
-  <form method="post" action="{html.escape(action)}">
-    <h1>Connect Face Detect</h1>
-    {error_html}
-    <input type="hidden" name="txn_id" value="{html.escape(txn_id)}" />
-    <label>Access token</label>
-    <input name="access_token" type="password" required autocomplete="off" />
-    <button type="submit">Connect</button>
-  </form>
-</body>
-</html>"""
 
 
 class FaceOAuthProvider(InMemoryOAuthProvider):
@@ -92,6 +67,7 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
         self._pending: dict[str, _Pending] = {}
         # Path the public URL is served under, e.g. "/face-detect-custom-gpt" (empty if none).
         self._public_path = urlparse(public_base_url).path.rstrip("/")
+        logger.info("Face OAuth provider ready for issuer %s", issuer)
 
     def _form_path(self) -> str:
         return f"{self._public_path}{OAUTH_MOUNT}/login"
@@ -135,6 +111,7 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
         params: AuthorizationParams,
     ) -> str:
         if not client.client_id or client.client_id not in self.clients:
+            logger.warning("Authorize rejected for unregistered client")
             raise AuthorizeError(error="unauthorized_client", error_description="Client is not registered")
         txn_id = secrets.token_urlsafe(24)
         self._pending[txn_id] = _Pending(
@@ -147,6 +124,7 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
             resource=params.resource,
             expires_at=time.time() + PENDING_TTL,
         )
+        logger.info("Authorization pending for client %s", client.client_id)
         return f"{self._form_path()}?txn_id={txn_id}"
 
     def _sign(self, txn_id: str) -> str:
@@ -162,8 +140,9 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
     async def _login_get(self, request: Request) -> HTMLResponse:
         txn_id = request.query_params.get("txn_id", "").strip()
         if self._pending_or_none(txn_id) is None:
+            logger.warning("Login page requested with an invalid or expired session")
             return HTMLResponse("This login link is invalid or expired. Start again from ChatGPT.", status_code=400)
-        response = HTMLResponse(_login_page(txn_id, self._form_path()))
+        response = HTMLResponse(render_login_page(txn_id, self._form_path()))
         response.set_cookie(
             "face_login_csrf",
             self._sign(txn_id),
@@ -182,15 +161,18 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
         cookie = request.cookies.get("face_login_csrf")
         expected = self._sign(txn_id)
         if not txn_id or not cookie or len(cookie) != len(expected) or not hmac.compare_digest(expected, cookie):
+            logger.warning("Login rejected because the session cookie did not match")
             return HTMLResponse("Invalid login session.", status_code=400)
 
         pending = self._pending_or_none(txn_id)
         if pending is None:
+            logger.warning("Login rejected because the authorization session expired")
             return HTMLResponse("This authorization session expired. Start again from ChatGPT.", status_code=400)
 
         token_ok = hmac.compare_digest(submitted.encode(), self._login_token.encode()) if len(submitted) == len(self._login_token) else False
         if not token_ok:
-            response = HTMLResponse(_login_page(txn_id, self._form_path(), "Invalid access token."), status_code=401)
+            logger.warning("Login rejected because the access token did not match")
+            response = HTMLResponse(render_login_page(txn_id, self._form_path(), "Invalid access token."), status_code=401)
             return response
 
         code = secrets.token_urlsafe(32)
@@ -206,9 +188,16 @@ class FaceOAuthProvider(InMemoryOAuthProvider):
             subject="face-detect",
         )
         self._pending.pop(txn_id, None)
+        logger.info("Login succeeded for client %s", pending.client_id)
         response = RedirectResponse(
             construct_redirect_uri(pending.redirect_uri, code=code, state=pending.state),
             status_code=302,
         )
         response.delete_cookie("face_login_csrf", path=self._cookie_path())
         return response
+
+
+auth = FaceOAuthProvider(
+    public_base_url=PUBLIC_BASE_URL,
+    login_token=FACE_DETECT_LOGIN_TOKEN,
+)
